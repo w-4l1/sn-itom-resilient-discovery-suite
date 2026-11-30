@@ -1,0 +1,218 @@
+<?xml version="1.0" encoding="UTF-8"?><record_update table="sys_script_include">
+    <sys_script_include action="INSERT_OR_UPDATE">
+        <access>public</access>
+        <active>true</active>
+        <api_name>x_1850267_itom_r_0.ITOMCertDiscoveryParserUtil</api_name>
+        <caller_access/>
+        <client_callable>false</client_callable>
+        <description/>
+        <mobile_callable>false</mobile_callable>
+        <name>ITOMCertDiscoveryParserUtil</name>
+        <sandbox_callable>false</sandbox_callable>
+        <script><![CDATA[var ITOMCertDiscoveryParserUtil = Class.create();
+ITOMCertDiscoveryParserUtil.prototype = {
+
+    initialize: function() {
+        this.SCOPE = gs.getCurrentScopeName();
+        this.CRITICAL_DAYS = parseInt(gs.getProperty(this.SCOPE + '.cert_critical_expiry_days', '14'), 10);
+        this.WARNING_DAYS = parseInt(gs.getProperty(this.SCOPE + '.cert_warning_expiry_days', '30'), 10);
+    },
+
+    parseOpenSSLOutput: function(rawOutput) {
+        if (!rawOutput || typeof rawOutput !== 'string') {
+            return { valid: false, error: 'raw_output must be a non-empty OpenSSL certificate text block.' };
+        }
+
+        var text = String(rawOutput);
+        var cnMatch = text.match(/subject\s*=.*?CN\s*=\s*([^,\/\r\n]+)/i);
+        var issuerMatch = text.match(/issuer\s*=.*?CN\s*=\s*([^,\/\r\n]+)/i) || text.match(/issuer\s*=\s*([^\r\n]+)/i);
+        var serialMatch = text.match(/serial\s*=\s*([A-Fa-f0-9:]+)/i);
+        var notBeforeMatch = text.match(/notBefore\s*=\s*([^\r\n]+)/i);
+        var notAfterMatch = text.match(/notAfter\s*=\s*([^\r\n]+)/i);
+
+        if (!cnMatch || !notAfterMatch) {
+            return {
+                valid: false,
+                error: 'Could not extract required CN (subject) and notAfter fields from raw_output.'
+            };
+        }
+
+        var commonName = cnMatch[1].trim();
+        var issuer = issuerMatch ? issuerMatch[1].trim() : 'Unknown Issuer';
+        var serial = serialMatch ? serialMatch[1].trim() : 'Unknown';
+        var notBeforeRaw = notBeforeMatch ? notBeforeMatch[1].trim() : '';
+        var notAfterRaw = notAfterMatch[1].trim();
+
+        var expiryGdt = this._parseDateToGDT(notAfterRaw);
+        if (!expiryGdt) {
+            return {
+                valid: false,
+                error: 'Unrecognized notAfter date format: ' + notAfterRaw
+            };
+        }
+
+        var nowGdt = new GlideDateTime();
+        var diffMs = expiryGdt.getNumericValue() - nowGdt.getNumericValue();
+        var daysRemaining = Math.floor(diffMs / 86400000);
+
+        var status = 'HEALTHY';
+        if (daysRemaining < 0) {
+            status = 'EXPIRED';
+        } else if (daysRemaining <= this.CRITICAL_DAYS) {
+            status = 'CRITICAL';
+        } else if (daysRemaining <= this.WARNING_DAYS) {
+            status = 'WARNING';
+        }
+
+        return {
+            valid: true,
+            common_name: commonName,
+            issuer: issuer,
+            serial_number: serial,
+            not_before: notBeforeRaw,
+            not_after: notAfterRaw,
+            not_after_utc: expiryGdt.getValue(),
+            days_remaining: daysRemaining,
+            status: status
+        };
+    },
+
+    processCertificateScan: function(payload) {
+        if (!payload || !payload.node || !payload.raw_output) {
+            return {
+                http_status: 400,
+                status: 'ERROR',
+                message: 'Missing required fields: node and raw_output are mandatory.'
+            };
+        }
+
+        var parsed = this.parseOpenSSLOutput(payload.raw_output);
+        if (!parsed.valid) {
+            return {
+                http_status: 400,
+                status: 'PARSE_ERROR',
+                message: parsed.error
+            };
+        }
+
+        if (parsed.status === 'HEALTHY') {
+            gs.info('[ITOM-CertParser] Healthy cert ' + parsed.common_name + ' on ' + payload.node + ' (' + parsed.days_remaining + ' days left).');
+            return {
+                http_status: 200,
+                status: 'HEALTHY',
+                alert_action: 'SKIPPED',
+                parsed_certificate: parsed
+            };
+        }
+
+        var severity = (parsed.status === 'EXPIRED' || parsed.status === 'CRITICAL') ? 1 : 3;
+        var messageKey = 'ssl-cert-expiry::' + String(payload.node).trim() + '::' + parsed.common_name;
+        var desc = (parsed.days_remaining < 0)
+            ? 'SSL certificate ' + parsed.common_name + ' EXPIRED ' + Math.abs(parsed.days_remaining) + ' day(s) ago (notAfter: ' + parsed.not_after + ', Issuer: ' + parsed.issuer + ').'
+            : 'SSL certificate ' + parsed.common_name + ' expires in ' + parsed.days_remaining + ' day(s) (notAfter: ' + parsed.not_after + ', Issuer: ' + parsed.issuer + ').';
+
+        var alertUtil = new ITOMAlertCorrelationUtil();
+        var alertRes = alertUtil.ingestEvent({
+            source: String(payload.source || 'DiscoveryCertPattern'),
+            node: String(payload.node).trim(),
+            metric_name: 'SSL Certificate Expiry',
+            severity: severity,
+            message_key: messageKey,
+            description: desc
+        });
+
+        gs.info('[ITOM-CertParser] Routed ' + parsed.status + ' cert ' + parsed.common_name + ' -> ' + alertRes.action + ' (' + (alertRes.alert_number || 'N/A') + ')');
+
+        return {
+            http_status: alertRes.http_status || 200,
+            status: parsed.status,
+            alert_action: alertRes.action,
+            alert_number: alertRes.alert_number || 'None',
+            event_count: alertRes.event_count || 0,
+            ci_bound: alertRes.ci_bound || 'Unbound',
+            incident_number: alertRes.incident_number || 'None',
+            parsed_certificate: parsed
+        };
+    },
+
+    runScheduledCertAudit: function() {
+        var summary = { table_available: false, scanned: 0, alerted: 0, healthy: 0 };
+        var certGr = new GlideRecord('cmdb_ci_certificate');
+        if (!certGr.isValid()) {
+            gs.info('[ITOM-CertAudit] cmdb_ci_certificate table not active on instance. Use POST /certificates/parse for Discovery pattern ingestion. Summary: ' + JSON.stringify(summary));
+            return summary;
+        }
+
+        summary.table_available = true;
+        certGr.addNotNullQuery('valid_to');
+        certGr.addQuery('install_status', '!=', 7);
+        certGr.query();
+
+        var nowGdt = new GlideDateTime();
+        var alertUtil = new ITOMAlertCorrelationUtil();
+
+        while (certGr.next()) {
+            summary.scanned++;
+            var validTo = new GlideDateTime(certGr.getValue('valid_to'));
+            var daysLeft = Math.floor((validTo.getNumericValue() - nowGdt.getNumericValue()) / 86400000);
+            if (daysLeft > this.WARNING_DAYS) {
+                summary.healthy++;
+                continue;
+            }
+
+            var cn = certGr.getValue('name') || certGr.getUniqueValue();
+            var sev = (daysLeft <= this.CRITICAL_DAYS) ? 1 : 3;
+            alertUtil.ingestEvent({
+                source: 'CMDBCertAudit',
+                node: cn,
+                metric_name: 'SSL Certificate Expiry',
+                severity: sev,
+                message_key: 'cmdb-cert-expiry::' + certGr.getUniqueValue(),
+                description: 'CMDB certificate ' + cn + ' expires in ' + daysLeft + ' day(s) (valid_to: ' + validTo.getValue() + ').'
+            });
+            summary.alerted++;
+        }
+
+        gs.info('[ITOM-CertAudit] Scheduled audit completed: ' + JSON.stringify(summary));
+        return summary;
+    },
+
+    _parseDateToGDT: function(dateStr) {
+        var clean = String(dateStr || '').trim();
+        var months = {
+            jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06',
+            jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12'
+        };
+
+        var ossl = clean.match(/^([A-Za-z]{3})\s+(\d{1,2})\s+(\d{2}:\d{2}:\d{2})\s+(\d{4})/i);
+        if (ossl) {
+            var mm = months[ossl[1].toLowerCase()];
+            if (!mm) return null;
+            var dd = ossl[2].length === 1 ? '0' + ossl[2] : ossl[2];
+            return new GlideDateTime(ossl[4] + '-' + mm + '-' + dd + ' ' + ossl[3]);
+        }
+
+        var iso = clean.match(/^(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}:\d{2}))?/);
+        if (iso) {
+            return new GlideDateTime(iso[1] + ' ' + (iso[2] || '00:00:00'));
+        }
+
+        return null;
+    },
+
+    type: 'ITOMCertDiscoveryParserUtil'
+};]]></script>
+        <sys_class_name>sys_script_include</sys_class_name>
+        <sys_created_by>admin</sys_created_by>
+        <sys_created_on>2026-11-30 09:34:40</sys_created_on>
+        <sys_id>fcbbf83273f41350e9bdf7303ab8b72d</sys_id>
+        <sys_mod_count>0</sys_mod_count>
+        <sys_name>ITOMCertDiscoveryParserUtil</sys_name>
+        <sys_package display_value="ITOM Resilient Discovery Suite" source="x_1850267_itom_r_0">d8bf79b473705310e9bdf7303ab8b7d7</sys_package>
+        <sys_policy/>
+        <sys_scope display_value="ITOM Resilient Discovery Suite">d8bf79b473705310e9bdf7303ab8b7d7</sys_scope>
+        <sys_update_name>sys_script_include_fcbbf83273f41350e9bdf7303ab8b72d</sys_update_name>
+        <sys_updated_by>admin</sys_updated_by>
+        <sys_updated_on>2026-11-30 09:34:40</sys_updated_on>
+    </sys_script_include>
+</record_update>
